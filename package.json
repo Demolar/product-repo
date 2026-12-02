@@ -1,0 +1,7 @@
+{
+  "name": "product-repo",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Sample product application for the documentation-sync tutorial."
+}
