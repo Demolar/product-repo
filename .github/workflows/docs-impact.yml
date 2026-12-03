@@ -1,0 +1,195 @@
+name: Docs impact
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [main]
+
+concurrency:
+  group: docs-impact-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  impact:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Check out the product
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Collect the changed files
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: git diff --name-only "$BASE_SHA...$HEAD_SHA" > changed-files.txt
+
+      - name: Check out the documentation
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/docs-repo
+          path: docs-repo
+          persist-credentials: false
+
+      - name: Find the affected pages
+        id: impact
+        run: node scripts/docs-impact.mjs --changed-files changed-files.txt --docs docs-repo --json impact.json
+
+      - name: Comment on the product pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COUNT: ${{ steps.impact.outputs.count }}
+          PAGES_JSON: ${{ steps.impact.outputs.pages }}
+        run: |
+          if [ "$COUNT" = "0" ]; then
+            BODY=$(printf '%s\n' '<!-- docs-impact -->' '' 'No documentation page depends on the changed files.')
+          else
+            BULLETS=$(printf '%s\n' "$PAGES_JSON" | jq -r '.[] | "- `\(.file)` because `\(.reasons | join("`, `"))` changed."')
+            BODY=$(printf '%s\n' '<!-- docs-impact -->' '' 'This pull request affects the documentation pages below. The draft opens after merge.' '' "$BULLETS")
+          fi
+          COMMENT_ID=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --paginate \
+            --jq '.[] | select(.body | contains("<!-- docs-impact -->")) | .id' | head -1)
+          if [ -n "$COMMENT_ID" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID" -f body="$BODY"
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -f body="$BODY"
+          fi
+
+  draft:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+    steps:
+      - name: Check out the product
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Collect the changed files
+        env:
+          BASE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.event.after }}
+        run: git diff --name-only "$BASE_SHA...$HEAD_SHA" > changed-files.txt
+
+      - name: Resolve the merged pull request
+        id: ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PR_NUMBER=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '.[0].number // empty')
+          if [ -n "$PR_NUMBER" ]; then
+            echo "branch=docs/product-pr-${PR_NUMBER}" >> "$GITHUB_OUTPUT"
+            echo "title=Docs update for product pull request ${PR_NUMBER}" >> "$GITHUB_OUTPUT"
+            echo "issue=Related to ${GITHUB_REPOSITORY}#${PR_NUMBER}." >> "$GITHUB_OUTPUT"
+            echo "product_ref=pull request ${PR_NUMBER}" >> "$GITHUB_OUTPUT"
+          else
+            SHORT="${GITHUB_SHA::7}"
+            echo "branch=docs/push-${SHORT}" >> "$GITHUB_OUTPUT"
+            echo "title=Docs update for commit ${SHORT}" >> "$GITHUB_OUTPUT"
+            echo "issue=Related to commit ${GITHUB_SHA}." >> "$GITHUB_OUTPUT"
+            echo "product_ref=commit ${SHORT}" >> "$GITHUB_OUTPUT"
+          fi
+
+
+      - name: Check out the documentation
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/docs-repo
+          token: ${{ secrets.DOCS_REPO_TOKEN }}
+          path: docs-repo
+
+      - name: Find the affected pages
+        id: impact
+        run: node scripts/docs-impact.mjs --changed-files changed-files.txt --docs docs-repo --json impact.json
+
+      - name: Prepare the agent files
+        env:
+          BASE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.event.after }}
+          PAGES_JSON: ${{ steps.impact.outputs.pages }}
+          PRODUCT_REF: ${{ steps.ref.outputs.product_ref }}
+          BRANCH: ${{ steps.ref.outputs.branch }}
+        run: |
+          mkdir -p docs-repo/.docs-impact
+          git diff "$BASE_SHA...$HEAD_SHA" > docs-repo/.docs-impact/product.diff
+          git diff --name-only "$BASE_SHA...$HEAD_SHA" > docs-repo/.docs-impact/changed-files.txt
+          printf '%s\n' "$PAGES_JSON" > docs-repo/.docs-impact/pages.json
+          sed "s|{{PRODUCT_REF}}|${PRODUCT_REF}|g; s|{{PRODUCT_REPO}}|${GITHUB_REPOSITORY}|g" .github/docs-impact-prompt.md > docs-repo/.docs-impact/prompt.md
+          echo ".docs-impact/" >> docs-repo/.git/info/exclude
+          git -C docs-repo config user.name "github-actions[bot]"
+          git -C docs-repo config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C docs-repo checkout -B "$BRANCH"
+
+      - name: Install OpenCode
+        run: curl -fsSL https://opencode.ai/v2/install | bash
+
+      - name: Configure OpenCode
+        run: |
+          mkdir -p "$HOME/.config/opencode"
+          cat > "$HOME/.config/opencode/opencode.json" <<'EOF'
+          {
+            "$schema": "https://opencode.ai/config.json",
+            "model": "openrouter/baidu/ernie-5.5-flash-preview:free",
+            "providers": {
+              "openrouter": {
+                "settings": {
+                  "apiKey": "{env:OPENROUTER_API_KEY}"
+                }
+              }
+            }
+          }
+          EOF
+
+      - name: Run the agent
+        working-directory: docs-repo
+        env:
+          COUNT: ${{ steps.impact.outputs.count }}
+        run: |
+          if [ "$COUNT" = "0" ]; then
+            echo "No documentation page is affected. Skip the agent."
+            exit 0
+          fi
+          opencode run --standalone --auto --model "openrouter/baidu/ernie-5.5-flash-preview:free" "$(cat .docs-impact/prompt.md)"
+
+      - name: Check the agent changes
+        id: diff
+        working-directory: docs-repo
+        run: |
+          if [ -z "$(git status --porcelain -- . ':!.docs-impact')" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Commit and push
+        if: steps.diff.outputs.changed == 'true'
+        working-directory: docs-repo
+        env:
+          BRANCH: ${{ steps.ref.outputs.branch }}
+        run: |
+          git add -A
+          git commit -m "Update documentation from the product change"
+          git push --force origin "HEAD:${BRANCH}"
+
+      - name: Open the documentation pull request
+        if: steps.diff.outputs.changed == 'true'
+        working-directory: docs-repo
+        env:
+          GH_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}
+          BRANCH: ${{ steps.ref.outputs.branch }}
+          TITLE: ${{ steps.ref.outputs.title }}
+          ISSUE: ${{ steps.ref.outputs.issue }}
+        run: |
+          BODY=$(printf '%s\n' "This pull request updates the documentation for the product change in ${ISSUE}." '' 'Review the changes before you merge.')
+          gh pr create --base main --head "$BRANCH" --title "$TITLE" --body "$BODY"
