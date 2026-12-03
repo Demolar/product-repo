@@ -4,11 +4,12 @@ import {
   listUsers as listStoredUsers,
 } from '../store.js';
 
-export function createUser({ email, name }) {
+export function createUser({ email, name, role = 'member' }) {
   if (!email) throw new Error('email is required');
   if (!name) throw new Error('name is required');
 
-  return saveUser({ email, name });
+  const user = saveUser({ email, name });
+  return { ...user, role };
 }
 
 export function retrieveUser(id) {
