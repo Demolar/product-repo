@@ -140,7 +140,7 @@ jobs:
           cat > "$HOME/.config/opencode/opencode.json" <<'EOF'
           {
             "$schema": "https://opencode.ai/config.json",
-            "model": "openrouter/baidu/ernie-5.5-flash-preview:free",
+            "model": "openrouter/openrouter/free",
             "providers": {
               "openrouter": {
                 "settings": {
@@ -160,7 +160,7 @@ jobs:
             echo "No documentation page is affected. Skip the agent."
             exit 0
           fi
-          opencode run --standalone --auto --model "openrouter/baidu/ernie-5.5-flash-preview:free" "$(cat .docs-impact/prompt.md)"
+          opencode run --standalone --auto --model "openrouter/openrouter/free" "$(cat .docs-impact/prompt.md)"
 
       - name: Check the agent changes
         id: diff
